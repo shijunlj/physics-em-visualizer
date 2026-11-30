@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>矩形谐振腔</title>
+  <link rel="stylesheet" href="./metal_mode_demo.css">
+</head>
+<body>
+  <main>
+    <section class="scene" aria-labelledby="demo-title">
+      <h1 id="demo-title">矩形谐振腔</h1>
+      <canvas id="model" tabindex="0" aria-label="封闭的理想导体矩形腔。蓝色箭头为电场，红色箭头为磁场，黄色截面标出内部电场节点。可拖动或用方向键旋转，用滚轮、双指或加减键缩放。"></canvas>
+      <div class="legend">
+        <span class="key electric" id="electric-key">电场 E</span>
+        <span class="key magnetic" id="magnetic-key" hidden>磁场 H</span>
+        <span class="key marker" id="node-key" hidden>电场节点面</span>
+      </div>
+    </section>
+    <aside class="control-panel" aria-label="谐振腔操作与读数">
+      <form class="mode-form" id="mode-form" aria-label="波模" novalidate>
+        <div class="mode-indices">
+          <label><var>m</var><input id="mode-m" type="number" inputmode="numeric" min="0" step="1" value="1" required></label>
+          <label><var>n</var><input id="mode-n" type="number" inputmode="numeric" min="0" step="1" value="1" required></label>
+          <label><var>p</var><input id="mode-p" type="number" inputmode="numeric" min="0" step="1" value="0" required></label>
+        </div>
+        <button type="submit">应用波模</button>
+        <p class="mode-error" id="mode-error" role="alert" hidden></p>
+      </form>
+      <label class="control-row" id="polarization-row" hidden><span>偏振</span>
+        <select id="polarization">
+          <option value="TM">TM_z（H_z = 0）</option>
+          <option value="TE">TE_z（E_z = 0）</option>
+        </select>
+      </label>
+      <label class="control-row"><span>显示</span>
+        <select id="fields">
+          <option value="E">电场 E</option>
+          <option value="H">磁场 H</option>
+          <option value="EH">E 和 H</option>
+        </select>
+      </label>
+      <output class="readout" id="resonance" for="mode-m mode-n mode-p"></output>
+      <div class="view-actions">
+        <button type="button" id="play">播放</button>
+        <button type="button" id="reset">重置</button>
+      </div>
+      <p class="hint">拖动旋转 · 滚轮或双指缩放</p>
+    </aside>
+  </main>
+  <a class="home-link" href="./ed_index.html">← 返回电动力学主页</a>
+  <script src="./metal_mode_view.js"></script>
+  <script>
+    const c = 299792458;
+    const lengths = [0.30, 0.22, 0.15];
+    const size = lengths.map(length => length / 0.06);
+    const modeForm = document.getElementById('mode-form');
+    const modeInputs = [...modeForm.querySelectorAll('input')];
+    const modeError = document.getElementById('mode-error');
+    const polarizationRow = document.getElementById('polarization-row');
+    const polarizationControl = document.getElementById('polarization');
+    const fields = document.getElementById('fields');
+    const electricKey = document.getElementById('electric-key');
+    const magneticKey = document.getElementById('magnetic-key');
+    const nodeKey = document.getElementById('node-key');
+    const resonance = document.getElementById('resonance');
+    const dimensions = [
+      { start: [0, -0.25, -0.22], end: [size[0], -0.25, -0.22], caption: 'L₁ = 30 cm', shortCaption: 'L₁', nudge: [0, 13] },
+      { start: [size[0] + 0.27, 0, 0], end: [size[0] + 0.27, size[1], 0], caption: 'L₂ = 22 cm', shortCaption: 'L₂', nudge: [7, 11] },
+      { start: [-0.24, 0, 0], end: [-0.24, 0, size[2]], caption: 'L₃ = 15 cm', shortCaption: 'L₃', nudge: [-12, 0] }
+    ];
+    const baseFractions = [[0.12, 0.30, 0.50, 0.70, 0.88], [0.16, 0.39, 0.61, 0.84], [0.21, 0.50, 0.79]];
+    const maxAxisSamples = 8;
+    const maxPlanesPerAxis = 6;
+    let appliedMode = modeInputs.map(input => input.valueAsNumber);
+    let samples = [];
+    let nodePlanes = [];
+
+    function axisSamples(order, axis) {
+      let fractions = baseFractions[axis];
+      if (order > 1) {
+        const count = Math.min(maxAxisSamples, 2 * order + 1);
+        const inset = 0.43 / size[axis];
+        // Uneven spacing keeps a sparse grid from repeatedly landing at the same phase.
+        fractions = Array.from({ length: count }, (_, i) =>
+          inset + (1 - 2 * inset) * (i / (count - 1)) ** (order > 3 ? 1.15 : 1));
+      }
+      return fractions.map(fraction => {
+        const phase = Math.PI * ((order * fraction) % 2);
+        return { coordinate: fraction * size[axis], sin: Math.sin(phase), cos: Math.cos(phase) };
+      });
+    }
+
+    function readMode(mode) {
+      appliedMode = mode;
+      const k = mode.map((order, axis) => Math.PI * order / lengths[axis]);
+      const waveNumber = Math.hypot(...k);
+      const frequency = c * waveNumber / (2 * Math.PI);
+      const [kx, ky, kz] = k.map(value => value / waveNumber);
+      const unmodulatedAxis = mode.indexOf(0);
+      polarizationRow.hidden = unmodulatedAxis >= 0;
+      let polarization;
+      if (unmodulatedAxis >= 0) {
+        polarization = [0, 1, 2].map(axis => Number(axis === unmodulatedAxis));
+      } else if (polarizationControl.value === 'TE') {
+        // TE_z: z × k is perpendicular to both z and k.
+        polarization = [-ky, kx, 0];
+      } else {
+        // TM_z: the projection of z perpendicular to k keeps the magnetic z component zero.
+        polarization = [-kx * kz, -ky * kz, kx * kx + ky * ky];
+      }
+      const polarizationLength = Math.hypot(...polarization);
+      const [ax, ay, az] = polarization.map(value => value / polarizationLength);
+      const [hx, hy, hz] = [ay * kz - az * ky, az * kx - ax * kz, ax * ky - ay * kx];
+      const grid = mode.map(axisSamples);
+      samples = grid[0].flatMap(x => grid[1].flatMap(y => grid[2].map(z => ({
+        at: [x.coordinate, y.coordinate, z.coordinate],
+        electric: [ax * x.cos * y.sin * z.sin, ay * x.sin * y.cos * z.sin, az * x.sin * y.sin * z.cos],
+        // η₀H uses the negative curl of E divided by |k|, with a quarter-period shift.
+        magnetic: [hx * x.sin * y.cos * z.cos, hy * x.cos * y.sin * z.cos, hz * x.cos * y.cos * z.sin]
+      }))));
+
+      const amplitudes = [ax, ay, az];
+      nodePlanes = mode.flatMap((order, axis) => {
+        if (order < 2 || amplitudes[axis] !== 0) return [];
+        const count = Math.min(order - 1, maxPlanesPerAxis);
+        return Array.from({ length: count }, (_, i) => {
+          const node = Math.round(order * ((i + 1) / (count + 1)));
+          return { axis, offset: size[axis] * node / order };
+        });
+      });
+      resonance.value = `谐振频率 ${(frequency / 1e9).toFixed(3)} GHz`;
+      nodeKey.hidden = nodePlanes.length === 0;
+      nodeKey.textContent = mode.some((order, axis) => amplitudes[axis] === 0 && order - 1 > maxPlanesPerAxis)
+        ? '部分电场节点面' : '电场节点面';
+    }
+
+    function vectors(phase) {
+      const showE = fields.value.includes('E');
+      const showH = fields.value.includes('H');
+      const electricTime = Math.cos(phase);
+      const magneticTime = Math.sin(phase);
+      const arrows = [];
+      for (const { at, electric, magnetic } of samples) {
+        if (showE) arrows.push({ at, vector: electric.map(value => value * electricTime), field: 'E' });
+        if (showH) arrows.push({ at, vector: magnetic.map(value => value * magneticTime), field: 'H' });
+      }
+      return arrows;
+    }
+
+    function markers() {
+      return nodePlanes;
+    }
+
+    function initialPhase() {
+      return { E: 0, H: Math.PI / 2, EH: Math.PI / 4 }[fields.value];
+    }
+
+    readMode(appliedMode);
+    const view = createMetalModeView({ size, axes: [0, 1, 2], angles: [0.66, 0.52],
+      dimensions, vectors, markers, initialPhase });
+    modeForm.addEventListener('submit', event => {
+      event.preventDefault();
+      const mode = modeInputs.map(input => input.valueAsNumber);
+      let error = '';
+      if (mode.some(order => !Number.isSafeInteger(order) || order < 0)) {
+        error = '请填写三个非负整数。';
+      } else if (mode.filter(order => order > 0).length < 2) {
+        error = '至少两个波模指标须大于 0。';
+      }
+      modeError.hidden = !error;
+      modeError.textContent = error;
+      if (error) return;
+      readMode(mode);
+      view.draw();
+    });
+    polarizationControl.addEventListener('change', () => {
+      readMode(appliedMode);
+      view.draw();
+    });
+    fields.addEventListener('change', () => {
+      electricKey.hidden = !fields.value.includes('E');
+      magneticKey.hidden = !fields.value.includes('H');
+      view.setPausedPhase(initialPhase());
+    });
+  </script>
+</body>
+</html>
