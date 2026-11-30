@@ -33,13 +33,13 @@
           <option value="TE">TE_z（E_z = 0）</option>
         </select>
       </label>
-      <label class="control-row"><span>显示</span>
-        <select id="fields">
-          <option value="E">电场 E</option>
-          <option value="H">磁场 H</option>
-          <option value="EH">E 和 H</option>
-        </select>
-      </label>
+      <fieldset class="field-choices" id="fields">
+        <legend>显示</legend>
+        <div>
+          <label><input id="show-electric" type="checkbox" checked>电场 E</label>
+          <label><input id="show-magnetic" type="checkbox">磁场 H</label>
+        </div>
+      </fieldset>
       <output class="readout" id="resonance" for="mode-m mode-n mode-p"></output>
       <div class="view-actions">
         <button type="button" id="play">播放</button>
@@ -60,6 +60,8 @@
     const polarizationRow = document.getElementById('polarization-row');
     const polarizationControl = document.getElementById('polarization');
     const fields = document.getElementById('fields');
+    const electricToggle = document.getElementById('show-electric');
+    const magneticToggle = document.getElementById('show-magnetic');
     const electricKey = document.getElementById('electric-key');
     const magneticKey = document.getElementById('magnetic-key');
     const nodeKey = document.getElementById('node-key');
@@ -136,8 +138,8 @@
     }
 
     function vectors(phase) {
-      const showE = fields.value.includes('E');
-      const showH = fields.value.includes('H');
+      const showE = electricToggle.checked;
+      const showH = magneticToggle.checked;
       const electricTime = Math.cos(phase);
       const magneticTime = Math.sin(phase);
       const arrows = [];
@@ -153,7 +155,8 @@
     }
 
     function initialPhase() {
-      return { E: 0, H: Math.PI / 2, EH: Math.PI / 4 }[fields.value];
+      if (!magneticToggle.checked) return 0;
+      return electricToggle.checked ? Math.PI / 4 : Math.PI / 2;
     }
 
     readMode(appliedMode);
@@ -179,8 +182,8 @@
       view.draw();
     });
     fields.addEventListener('change', () => {
-      electricKey.hidden = !fields.value.includes('E');
-      magneticKey.hidden = !fields.value.includes('H');
+      electricKey.hidden = !electricToggle.checked;
+      magneticKey.hidden = !magneticToggle.checked;
       view.setPausedPhase(initialPhase());
     });
   </script>

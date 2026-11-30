@@ -1,9 +1,8 @@
-function createMetalModeView({ size, axes, angles, openAxis, dimensions, vectors, markers, initialPhase }) {
+function createMetalModeView({ size, axes, angles, openAxis, freeRotation = false, dimensions, vectors, markers,
+  currentLines = () => [], initialPhase }) {
   const canvas = document.getElementById('model');
   const ctx = canvas.getContext('2d');
   const play = document.getElementById('play');
-  const zoomIn = document.getElementById('zoom-in');
-  const zoomOut = document.getElementById('zoom-out');
   const styles = getComputedStyle(document.documentElement);
   const color = variable => styles.getPropertyValue(variable).trim();
   const fieldColors = { E: color('--electric'), H: color('--magnetic') };
@@ -13,6 +12,7 @@ function createMetalModeView({ size, axes, angles, openAxis, dimensions, vectors
   const accent = color('--accent');
   const marker = color('--marker');
   const phaseMarker = color('--phase-marker');
+  const surfaceCurrent = color('--surface-current');
   const minZoom = 0.6;
   const maxZoom = 2;
   const zoomStep = 1.18;
@@ -24,6 +24,7 @@ function createMetalModeView({ size, axes, angles, openAxis, dimensions, vectors
   let pinch = null;
   let trackpadZoom = null;
   let [yaw, elevation] = angles;
+  let orientation = viewFromAngles();
   let zoom = 1;
   let width = 0;
   let height = 0;
@@ -112,12 +113,22 @@ function createMetalModeView({ size, axes, angles, openAxis, dimensions, vectors
     });
   }
 
-  function draw() {
-    if (!width || !height) return;
+  function viewFromAngles() {
     const cos = Math.cos(yaw);
     const sin = Math.sin(yaw);
     const tilt = Math.sin(elevation);
     const rise = Math.cos(elevation);
+    const lateralSign = axes[1] === (axes[0] + 1) % 3 ? 1 : -1;
+    // Each model axis expressed as screen-right, screen-down, and toward the viewer.
+    return [
+      [cos, tilt * sin, rise * sin],
+      [lateralSign * sin, -lateralSign * tilt * cos, -lateralSign * rise * cos],
+      [0, -rise, tilt]
+    ];
+  }
+
+  function draw() {
+    if (!width || !height) return;
     const centerX = width / 2;
     const centerY = height / 2;
     const compact = width < 520;
@@ -125,16 +136,17 @@ function createMetalModeView({ size, axes, angles, openAxis, dimensions, vectors
       (width - (compact ? 64 : 128)) / (horizontalSpan + 0.6),
       (height - 90) / (verticalSpan + 0.45)
     );
+    const [uAxis, vAxis, wAxis] = orientation;
     const camera = [];
-    camera[axes[0]] = sin * rise;
-    camera[axes[1]] = -cos * rise;
-    camera[axes[2]] = tilt;
+    camera[axes[0]] = uAxis[2];
+    camera[axes[1]] = vAxis[2];
+    camera[axes[2]] = wAxis[2];
     const visible = ({ axis, offset }) => (offset ? camera[axis] : -camera[axis]) > 0;
 
     function project(point) {
       const [u, v, w] = axes.map(axis => point[axis] - size[axis] / 2);
-      return [centerX + scale * (cos * u + sin * v),
-        centerY + scale * (tilt * (sin * u - cos * v) - rise * w)];
+      return [centerX + scale * (uAxis[0] * u + vAxis[0] * v + wAxis[0] * w),
+        centerY + scale * (uAxis[1] * u + vAxis[1] * v + wAxis[1] * w)];
     }
 
     ctx.clearRect(0, 0, width, height);
@@ -156,6 +168,34 @@ function createMetalModeView({ size, axes, angles, openAxis, dimensions, vectors
       ctx.setLineDash([]);
     }
 
+    const visibleWalls = faces.filter(face => face.axis !== openAxis && visible(face));
+    const onWall = (point, { axis, offset }) => Math.abs(point[axis] - offset) < 1e-7;
+    function strokeCurrent(points) {
+      if (points.length < 2) return;
+      const projected = points.map(project);
+      path(projected, surfaceCurrent, compact ? 1.25 : 1.65);
+      const mid = Math.floor((projected.length - 1) / 2);
+      arrow(projected[Math.max(0, mid - 1)], projected[mid + 1], surfaceCurrent, 1.45, compact ? 4 : 5.5);
+    }
+
+    for (const { points, strength } of currentLines(phase)) {
+      ctx.globalAlpha = 0.42 + 0.58 * Math.min(strength, 1);
+      let run = [];
+      for (let i = 1; i < points.length; i++) {
+        const from = points[i - 1];
+        const to = points[i];
+        if (visibleWalls.some(wall => onWall(from, wall) && onWall(to, wall))) {
+          if (!run.length) run.push(from);
+          run.push(to);
+        } else {
+          strokeCurrent(run);
+          run = [];
+        }
+      }
+      strokeCurrent(run);
+    }
+    ctx.globalAlpha = 1;
+
     const depth = ({ at }) => at.reduce((sum, value, axis) => sum + value * camera[axis], 0);
     const samples = vectors(phase).sort((a, b) => depth(a) - depth(b));
     const factor = inCavity ? 0.82 : 0.55;
@@ -169,27 +209,36 @@ function createMetalModeView({ size, axes, angles, openAxis, dimensions, vectors
     }
     ctx.globalAlpha = 1;
 
-    for (const { start, end, caption, shortCaption, nudge, direction } of dimensions) {
+    for (const { start, end, caption, shortCaption, nudge, direction, outward } of dimensions) {
       const a = project(start);
       const b = project(end);
+      let [labelX, labelY] = nudge;
       if (direction) {
         arrow(a, b, accent, 1.65, 8);
       } else {
+        const length = Math.hypot(b[0] - a[0], b[1] - a[1]);
+        if (length < 2) continue;
         path([a, b], muted, 1);
-        const angle = Math.atan2(b[1] - a[1], b[0] - a[0]);
-        const dx = 3.75 * Math.sin(angle);
-        const dy = 3.75 * Math.cos(angle);
-        for (const [x, y] of [a, b]) path([[x - dx, y + dy], [x + dx, y - dy]], muted);
+        const nx = (a[1] - b[1]) / length;
+        const ny = (b[0] - a[0]) / length;
+        for (const [x, y] of [a, b]) path([[x + 3.75 * nx, y + 3.75 * ny], [x - 3.75 * nx, y - 3.75 * ny]], muted);
+        if (outward) {
+          const [x, y] = project(start.map((value, axis) => value + outward[axis]));
+          const component = (x - a[0]) * nx + (y - a[1]) * ny;
+          const side = Math.max(-1, Math.min(1, component / (0.3 * scale)));
+          const offset = Math.hypot(...nudge) * side;
+          labelX = nx * offset;
+          labelY = ny * offset;
+        }
       }
       label(compact && shortCaption ? shortCaption : caption,
-        (a[0] + b[0]) / 2 + nudge[0], (a[1] + b[1]) / 2 + nudge[1],
+        (a[0] + b[0]) / 2 + labelX, (a[1] + b[1]) / 2 + labelY,
         direction ? accent : muted);
     }
 
     const origin = [width - 50, 46];
     const [ox, oy] = origin;
-    const triad = [[cos, tilt * sin], [sin, -tilt * cos], [0, -rise]];
-    for (const [i, [dx, dy]] of triad.entries()) {
+    for (const [i, [dx, dy]] of orientation.entries()) {
       const length = Math.hypot(dx, dy);
       if (length < 0.12) continue;
       arrow(origin, [ox + 27 * dx, oy + 27 * dy], muted, 1.25, 6);
@@ -213,14 +262,26 @@ function createMetalModeView({ size, axes, angles, openAxis, dimensions, vectors
 
   function setZoom(value) {
     zoom = Math.max(minZoom, Math.min(maxZoom, value));
-    if (zoomIn) zoomIn.disabled = zoom === maxZoom;
-    if (zoomOut) zoomOut.disabled = zoom === minZoom;
     draw();
   }
 
   function rotate(horizontal, vertical) {
-    yaw = (yaw - horizontal) % tau;
-    elevation = Math.max(0.15, Math.min(1.27, elevation + vertical));
+    if (freeRotation) {
+      const cosHorizontal = Math.cos(horizontal);
+      const sinHorizontal = Math.sin(horizontal);
+      const cosVertical = Math.cos(vertical);
+      const sinVertical = Math.sin(vertical);
+      // Apply each drag in screen coordinates, even after the model turns upside down.
+      orientation = orientation.map(([x, y, z]) => {
+        const right = x * cosHorizontal + z * sinHorizontal;
+        const depth = z * cosHorizontal - x * sinHorizontal;
+        return [right, y * cosVertical + depth * sinVertical, depth * cosVertical - y * sinVertical];
+      });
+    } else {
+      yaw = (yaw - horizontal) % tau;
+      elevation = Math.max(0.15, Math.min(1.27, elevation + vertical));
+      orientation = viewFromAngles();
+    }
     draw();
   }
 
@@ -235,15 +296,13 @@ function createMetalModeView({ size, axes, angles, openAxis, dimensions, vectors
   document.getElementById('reset').addEventListener('click', () => {
     pause();
     [yaw, elevation] = angles;
+    orientation = viewFromAngles();
     phase = initialPhase();
     pointers.clear();
     pinch = null;
     trackpadZoom = null;
     setZoom(1);
   });
-  zoomIn?.addEventListener('click', () => setZoom(zoom * zoomStep));
-  zoomOut?.addEventListener('click', () => setZoom(zoom / zoomStep));
-
   function pointerDistance() {
     const [first, second] = pointers.values();
     return Math.hypot(first.clientX - second.clientX, first.clientY - second.clientY);
