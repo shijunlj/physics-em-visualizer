@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>不同参考系中的电荷相互作用</title>
+  <link rel="stylesheet" href="./metal_mode_demo.css">
+  <style>
+    #model {
+      position: absolute;
+      inset: 52px 12px 70px;
+      width: calc(100% - 24px);
+      height: calc(100% - 122px);
+      touch-action: auto;
+      cursor: default;
+    }
+    .key.retarded { color: var(--muted); }
+    .key.velocity { color: var(--accent); }
+    :is(.key.retarded, .key.field)::before { border-top-style: dashed; }
+    .control-panel .hint { line-height: 1.55; }
+    .frame-speed { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+    #boost { background: var(--accent); color: #142e2b; font-weight: 650; }
+    #boost:hover { background: #a0f1df; }
+  </style>
+</head>
+<body>
+  <main>
+    <section class="scene" aria-labelledby="demo-title">
+      <h1 id="demo-title">不同参考系中的电荷相互作用</h1>
+      <canvas id="model" role="img" aria-label="试探电荷处的电磁场、受力和电荷速度" aria-describedby="event">
+        源电荷 Q 与试探电荷 q 的连线沿 y 方向，两颗电荷具有相同的 x 方向速度。
+      </canvas>
+      <div class="legend">
+        <span class="key electric field" data-layer="fields" hidden>电场 E</span>
+        <span class="key magnetic field" data-layer="fields" hidden>磁场 cB</span>
+        <span class="key electric" data-layer="forces">电场力</span>
+        <span class="key magnetic" data-layer="forces">磁场力</span>
+        <span class="key surface-current" data-layer="forces">固有力</span>
+        <span class="key velocity">电荷速度 v</span>
+        <span class="key retarded" id="retarded-key" hidden>推迟位置</span>
+      </div>
+    </section>
+
+    <aside class="control-panel" aria-label="参考系和试探电荷">
+      <p class="hint" id="event">两颗同号电荷保持固定间距。紫色箭头表示换算到试探电荷 q 静止系的电磁合力。</p>
+      <div class="frame-speed">
+        <button type="button" id="boost">改变参考系速度</button>
+        <span id="velocity-value" class="readout"></span>
+      </div>
+      <fieldset class="field-choices">
+        <legend>显示</legend>
+        <div>
+          <label><input type="checkbox" id="show-fields">电磁场</label>
+          <label><input type="checkbox" id="show-forces" checked>力</label>
+          <label><input type="checkbox" id="retarded">推迟位置</label>
+        </div>
+      </fieldset>
+    </aside>
+  </main>
+  <a class="home-link" href="./ed_index.html">← 返回电动力学主页</a>
+
+  <script>
+    const velocityValue = document.getElementById('velocity-value');
+    const boost = document.getElementById('boost');
+    const showFields = document.getElementById('show-fields');
+    const showForces = document.getElementById('show-forces');
+    const retarded = document.getElementById('retarded');
+    const fieldKeys = document.querySelectorAll('[data-layer="fields"]');
+    const forceKeys = document.querySelectorAll('[data-layer="forces"]');
+    const retardedKey = document.getElementById('retarded-key');
+    const canvas = document.getElementById('model');
+    const styles = getComputedStyle(document.documentElement);
+    const color = name => styles.getPropertyValue(name).trim();
+    const electric = color('--electric');
+    const magnetic = color('--magnetic');
+    const accent = color('--accent');
+    const muted = color('--muted');
+    const gold = color('--marker');
+    const purple = color('--surface-current');
+    const text = color('--text');
+    const separation = 1.15;
+    const movingBeta = 0.8;
+    const sweepRate = movingBeta / 3;
+    const yaw = 0.67;
+    const elevation = 0.38;
+    const cos = Math.cos(yaw);
+    const sin = Math.sin(yaw);
+    const tilt = Math.sin(elevation);
+    const rise = Math.cos(elevation);
+    let beta = 0;
+    let targetBeta = 0;
+    let frame = null;
+    let previousTime = null;
+
+    function interactionAtProbe(beta) {
+      const gamma = 1 / Math.sqrt(1 - beta * beta);
+      const electricField = gamma;
+      const magneticField = beta * gamma;
+      const electricForce = electricField;
+      // Both charges share the same velocity, so the magnetic force is −qvB_z.
+      const magneticForce = -beta * magneticField;
+      return {
+        electricField,
+        magneticField,
+        electricForce,
+        magneticForce,
+        properForce: gamma * (electricForce + magneticForce),
+        pastOffset: -beta * gamma * separation
+      };
+    }
+
+    function draw(canvas, probe) {
+      const width = canvas.clientWidth;
+      const height = canvas.clientHeight;
+      if (!width || !height) return;
+      const ctx = canvas.getContext('2d');
+      const pixelRatio = Math.min(devicePixelRatio || 1, 2);
+      const pixelWidth = Math.round(width * pixelRatio);
+      const pixelHeight = Math.round(height * pixelRatio);
+      if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+        canvas.width = pixelWidth;
+        canvas.height = pixelHeight;
+      }
+      ctx.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+
+      const scale = Math.min((width - 30) / 5.65, (height - 17) / 4.05);
+      const centerX = width * 0.52;
+      const centerY = height / 2 + 1.0 * scale;
+      const project = (x, y, z) => [centerX + scale * (cos * x - sin * z),
+        centerY + scale * (tilt * (sin * x + cos * z) - rise * y)];
+      const source = project(0, 0, 0);
+      const point = project(0, separation, 0);
+
+      function line(from, to, tint, thickness = 1) {
+        ctx.beginPath();
+        ctx.moveTo(...from);
+        ctx.lineTo(...to);
+        ctx.lineWidth = thickness;
+        ctx.strokeStyle = tint;
+        ctx.stroke();
+      }
+
+      function arrow(from, to, tint, thickness = 1.5, head = 8, dash = []) {
+        const [dx, dy] = [to[0] - from[0], to[1] - from[1]];
+        const length = Math.hypot(dx, dy);
+        if (length < 2) return;
+        const angle = Math.atan2(dy, dx);
+        const tip = Math.min(head, length * 0.5);
+        ctx.setLineDash(dash);
+        line(from, to, tint, thickness);
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.moveTo(...to);
+        for (const sign of [-1, 1]) {
+          ctx.lineTo(to[0] - tip * Math.cos(angle + sign * 0.46), to[1] - tip * Math.sin(angle + sign * 0.46));
+          if (sign < 0) ctx.moveTo(...to);
+        }
+        ctx.stroke();
+      }
+
+      function label(value, x, y, tint = text) {
+        ctx.font = '600 13px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = '#16243b';
+        ctx.strokeText(value, x, y);
+        ctx.fillStyle = tint;
+        ctx.fillText(value, x, y);
+      }
+
+      function dot(at, radius, fill) {
+        ctx.beginPath();
+        ctx.arc(...at, radius, 0, 2 * Math.PI);
+        ctx.fillStyle = fill;
+        ctx.fill();
+      }
+
+      const axisTint = `${muted}76`;
+      const axes = [
+        { tip: project(2.42, 0, 0), from: project(-2.6, 0, 0), name: 'x', nudge: [10, 2] },
+        { tip: project(0, 2.95, 0), from: source, name: 'y', nudge: [0, -10] },
+        { tip: project(0, 0, 1.03), from: source, name: 'z', nudge: [-9, 6] }
+      ];
+      for (const { tip, from, name, nudge } of axes) {
+        arrow(from, tip, axisTint, 1.05, 5);
+        label(name, tip[0] + nudge[0], tip[1] + nudge[1], muted);
+      }
+
+      line(source, point, `${muted}49`);
+      if (retarded.checked) {
+        const past = project(probe.pastOffset, 0, 0);
+        ctx.setLineDash([4, 4]);
+        line(past, point, muted, 1.3);
+        ctx.setLineDash([]);
+        if (Math.hypot(past[0] - source[0], past[1] - source[1]) > 16) {
+          dot(past, 3.6, muted);
+          label('推迟位置', Math.max(30, past[0] - 8), past[1] + 24, muted);
+        }
+      }
+
+      const velocityTip = project(1.16 * beta, 0, 0);
+      arrow([source[0], source[1] - 10], [velocityTip[0], velocityTip[1] - 10], accent, 2, 7);
+      if (scale * beta > 12) label('v', velocityTip[0], velocityTip[1] - 19, accent);
+
+      if (showFields.checked) {
+        const eTip = project(0, separation + 0.64 * probe.electricField, 0);
+        arrow(point, eTip, electric, 2.2, 8, [5, 3]);
+        label('E', eTip[0], eTip[1] - 9, electric);
+        const bTip = project(0, separation, 0.64 * probe.magneticField);
+        arrow(point, bTip, magnetic, 2.2, 8, [5, 3]);
+        if (scale * probe.magneticField > 14) label('cB', bTip[0] - 12, bTip[1], magnetic);
+      }
+
+      if (showForces.checked) {
+        const forces = [
+          [probe.electricForce, -16, electric, 'Fₑ'],
+          [probe.magneticForce, 0, magnetic, 'Fʙ'],
+          [probe.properForce, 16, purple, 'F′']
+        ];
+        for (const [amount, offset, tint, name] of forces) {
+          const base = [point[0] + offset, point[1]];
+          const tip = [base[0], base[1] - 0.68 * rise * scale * amount];
+          arrow(base, tip, tint, 2.35, 7.5);
+          if (Math.abs(base[1] - tip[1]) > 8) {
+            label(name, tip[0] + (amount < 0 ? 10 : 0), tip[1] - 9 * Math.sign(amount), tint);
+          }
+        }
+      }
+      for (const [at, symbol, fill] of [[source, 'Q', gold], [point, 'q', text]]) {
+        dot(at, 7.5, fill);
+        ctx.fillStyle = '#192338';
+        ctx.font = '700 13px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('+', at[0], at[1]);
+        label(symbol, at[0] + 12, at[1] + 12, fill);
+      }
+    }
+
+    function render() {
+      velocityValue.textContent = `v = ${beta.toFixed(2)}c`;
+      draw(canvas, interactionAtProbe(beta));
+    }
+
+    function updateDisplay() {
+      for (const key of fieldKeys) key.hidden = !showFields.checked;
+      for (const key of forceKeys) key.hidden = !showForces.checked;
+      retardedKey.hidden = !retarded.checked;
+      render();
+    }
+
+    function updateButton() {
+      boost.textContent = frame !== null ? '暂停变换'
+        : beta !== targetBeta ? '继续变换' : beta > 0 ? '切回静止系' : '改变参考系速度';
+    }
+
+    function pause() {
+      if (frame !== null) cancelAnimationFrame(frame);
+      frame = null;
+      previousTime = null;
+      updateButton();
+    }
+
+    function animate(time) {
+      const elapsed = previousTime === null ? 0 : Math.min(45, time - previousTime) / 1000;
+      previousTime = time;
+      const remaining = targetBeta - beta;
+      const step = elapsed * sweepRate;
+      beta = Math.abs(remaining) <= step ? targetBeta : beta + Math.sign(remaining) * step;
+      render();
+      if (beta === targetBeta) {
+        pause();
+      } else {
+        frame = requestAnimationFrame(animate);
+      }
+    }
+
+    boost.addEventListener('click', () => {
+      if (frame !== null) {
+        pause();
+        return;
+      }
+      if (beta === targetBeta) targetBeta = beta > 0 ? 0 : movingBeta;
+      frame = requestAnimationFrame(animate);
+      updateButton();
+    });
+    for (const control of [showFields, showForces, retarded]) {
+      control.addEventListener('change', updateDisplay);
+    }
+    const sizeObserver = new ResizeObserver(render);
+    sizeObserver.observe(canvas);
+    updateDisplay();
+  </script>
+</body>
+</html>
